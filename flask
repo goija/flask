@@ -1,0 +1,85 @@
+# Install necessary libraries if you haven't already
+# !pip install Flask redis
+
+from flask import Flask, request, jsonify
+import redis
+import os
+import hashlib
+import random
+import json
+
+app = Flask(__name__)
+redis_client = redis.StrictRedis.from_url(os.environ.get('REDIS_URL', 'redis://localhost:6379'), decode_responses=True)
+
+# Helpers
+def genCode():
+  return str(random.randint(0, 999999)).zfill(6)
+
+def key(phone):
+  return f'otp:{phone}'
+
+# Request code
+@app.route('/otp/request', methods=['POST'])
+def request_otp():
+  data = request.get_json()
+  phone = data.get('phone')
+  if not phone:
+    return jsonify({'error': 'phone required'}), 400
+
+  # Rate limit: 1 per 60s, max 5 per 15m
+  rlKey = f'otp:rl:{phone}'
+  count = redis_client.incr(rlKey)
+  if count == 1:
+    redis_client.expire(rlKey, 900) # 15m window
+  if count > 5:
+    return jsonify({'error': 'too many requests'}), 429
+
+  lockKey = f'otp:lock:{phone}'
+  locked = redis_client.set(lockKey, '1', nx=True, ex=60)
+  if not locked:
+    return jsonify({'error': 'wait before requesting again'}), 429
+
+  code = genCode()
+  # Store hash only
+  hash_code = hashlib.sha256(code.encode()).hexdigest()
+  redis_client.set(key(phone), json.dumps({'hash': hash_code, 'attempts': 0}), ex=300) # 5 min TTL
+
+  # TODO: send via SMS provider
+  # await sendSms(phone, f'Your code is {code}');
+
+  # For demo purposes only—do not return code in production
+  return jsonify({'status': 'sent', 'demo_code': code})
+
+# Verify code
+@app.route('/otp/verify', methods=['POST'])
+def verify_otp():
+  data = request.get_json()
+  phone = data.get('phone')
+  code = data.get('code')
+  if not phone or not code:
+    return jsonify({'error': 'phone and code required'}), 400
+
+  val = redis_client.get(key(phone))
+  if not val:
+    return jsonify({'error': 'code expired or not requested'}), 400
+
+  data = json.loads(val)
+
+  if data['attempts'] >= 3: # Assuming a maximum of 3 attempts
+      return jsonify({'error': 'too many attempts'}), 400
+
+  stored_hash = data['hash']
+  provided_hash = hashlib.sha256(code.encode()).hexdigest()
+
+  if stored_hash == provided_hash:
+      redis_client.delete(key(phone)) # Code successfully verified, delete it
+      return jsonify({'status': 'verified'})
+  else:
+      data['attempts'] += 1
+      redis_client.set(key(phone), json.dumps(data), ex=redis_client.ttl(key(phone))) # Increment attempts and update TTL
+      return jsonify({'error': 'invalid code'}), 400
+
+if __name__ == '__main__':
+  # This is for running the Flask app directly for testing.
+  # In a production environment, you would use a WSGI server.
+  app.run(debug=True)
